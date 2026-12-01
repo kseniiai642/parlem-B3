@@ -5,17 +5,120 @@ permissions:
   contents: read
 jobs:
   generate:
+    name: Generate Mock ${{ matrix.mock }}
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        mock: [C, D, E, F]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
       - run: pip install edge-tts
-      - run: sudo apt-get update && sudo apt-get install -y ffmpeg
-      - run: python upgrade-audio.py
+      - name: Check ffmpeg
+        run: command -v ffmpeg && command -v ffprobe || (sudo apt-get update && sudo apt-get install -y ffmpeg)
+      - name: Restore completed audio
+        uses: actions/cache/restore@v4
+        with:
+          path: .audio-cache
+          key: b3-neural-v2-${{ matrix.mock }}-${{ hashFiles('upgrade-audio.py') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            b3-neural-v2-${{ matrix.mock }}-${{ hashFiles('upgrade-audio.py') }}-
+      - name: Generate one mock
+        timeout-minutes: 75
+        env:
+          MOCK: ${{ matrix.mock }}
+        run: |
+          python -u - <<'PY'
+          import asyncio, hashlib, json, os, runpy
+          from pathlib import Path
+          ns = runpy.run_path('upgrade-audio.py')
+          scope = ns['main'].__globals__
+          source = Path('parlem-b3.html').read_text(encoding='utf-8')
+          start = source.index('const DATA=') + len('const DATA=')
+          old, _ = json.JSONDecoder().raw_decode(source[start:])
+          if len(old) < 2 or 'Neural Catalan audio' not in source:
+              raise RuntimeError('Upload the previous neural HTML with Mock A and B first.')
+          for m in old[:2]:
+              if not (all(x.get('audio') for k in ('locationAudio','detailAudio') for x in m[k]) and m.get('dialogueAudio') and m['writing'].get('audio') and all(len(x)>4 and x[4] for x in m['speaking'])):
+                  raise RuntimeError('Existing neural audio is incomplete: '+m['name'])
+          letter = os.environ['MOCK']
+          target = ns['NEW_MOCKS'][ord(letter)-ord('C')]
+          scope['NEW_MOCKS'] = [target]
+          original_clip = ns['clip']
+          cache = Path('.audio-cache'); cache.mkdir(exist_ok=True)
+          async def cached_clip(text, voice):
+              key = hashlib.sha256((str(voice)+'\n'+text).encode()).hexdigest()
+              f = cache / (key+'.txt')
+              if f.exists():
+                  data = f.read_text()
+                  if data.startswith('data:audio/mpeg;base64,') and len(data)>1000:
+                      print('Reusing completed clip',key[:10],flush=True)
+                      return data
+              data = await original_clip(text, voice)
+              tmp = f.with_suffix('.tmp'); tmp.write_text(data); tmp.replace(f)
+              return data
+          scope['clip'] = cached_clip
+          asyncio.run(ns['main']())
+          s = Path('upgraded/parlem-b3.html').read_text(encoding='utf-8')
+          p = s.index('const DATA=') + len('const DATA=')
+          mocks, _ = json.JSONDecoder().raw_decode(s[p:])
+          assert len(mocks)==3 and mocks[2]['name']==target['name']
+          Path(f'mock-{letter}.json').write_text(json.dumps(mocks[2],ensure_ascii=False),encoding='utf-8')
+          PY
+      - name: Save completed audio even if a clip failed
+        if: ${{ always() }}
+        uses: actions/cache/save@v4
+        with:
+          path: .audio-cache
+          key: b3-neural-v2-${{ matrix.mock }}-${{ hashFiles('upgrade-audio.py') }}-${{ github.run_id }}-${{ github.run_attempt }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mock-${{ matrix.mock }}
+          path: mock-${{ matrix.mock }}.json
+          if-no-files-found: error
+          overwrite: true
+  assemble:
+    name: Assemble six mocks
+    needs: generate
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: mock-*
+          path: parts
+          merge-multiple: true
+      - name: Build final HTML
+        run: |
+          python - <<'PY'
+          import json, re
+          from pathlib import Path
+          s=Path('parlem-b3.html').read_text(encoding='utf-8')
+          p=s.index('const DATA=')+len('const DATA=')
+          old,end=json.JSONDecoder().raw_decode(s[p:])
+          data=old[:2]+[json.loads(Path(f'parts/mock-{c}.json').read_text(encoding='utf-8')) for c in 'CDEF']
+          assert len(data)==6 and len({m['name'] for m in data})==6
+          for m in data:
+              assert len(m['reading'])==9 and len(m['matching'])==6 and len(m['locationAudio'])==4 and len(m['detailAudio'])==6 and len(m['tf'])==4 and len(m['speaking'])==3
+              assert all(x.get('audio') for k in ('locationAudio','detailAudio') for x in m[k]) and m.get('dialogueAudio') and m['writing'].get('audio') and all(len(x)>4 and x[4] for x in m['speaking'])
+          s=s[:p]+json.dumps(data,ensure_ascii=False,separators=(',',':')).replace('</','<\\/')+s[p+end:]
+          s=s.replace('Array.isArray(saved)&&saved.length===2?saved:[fresh(),fresh()]','DATA.map((_,i)=>Array.isArray(saved)&&saved[i]?saved[i]:fresh())')
+          assert 'DATA.map((_,i)=>Array.isArray(saved)' in s
+          s=s.replace('two original full-length mocks','six original full-length mocks (A–B standard, C–F upper-A2 challenge)')
+          s=s.replace('5. Take Mock B under timed conditions.','5. Take Mock B under timed conditions, then try the more demanding Mocks C–F.')
+          Path('upgraded').mkdir(exist_ok=True)
+          Path('upgraded/parlem-b3.html').write_text(s,encoding='utf-8')
+          print('Created six mocks with 90 audio tracks.')
+          PY
       - uses: actions/upload-artifact@v4
         with:
           name: parlem-b3-neural
           path: upgraded/parlem-b3.html
+          if-no-files-found: error
+          overwrite: true
